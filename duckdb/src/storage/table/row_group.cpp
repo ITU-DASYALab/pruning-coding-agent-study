@@ -1,4 +1,10 @@
+#include "duckdb/storage/table/predicate_cache.hpp"
 #include "duckdb/storage/table/row_group.hpp"
+#include "duckdb/storage/table/pruning_stats.hpp"
+#include "duckdb/storage/table/selective_stats.hpp"
+#include "duckdb/storage/table/data_table_info.hpp"
+
+#include <chrono>
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/serializer/binary_serializer.hpp"
@@ -22,6 +28,7 @@
 #include "duckdb/transaction/duck_transaction_manager.hpp"
 #include "duckdb/storage/table/row_id_column_data.hpp"
 #include "duckdb/main/settings.hpp"
+#include <cstdlib>
 
 namespace duckdb {
 
@@ -176,8 +183,13 @@ DataTableInfo &RowGroup::GetTableInfo() {
 void RowGroup::InitializeEmpty(const vector<LogicalType> &types) {
 	// set up the segment trees for the column segments
 	D_ASSERT(columns.empty());
+	auto &specs = GetTableInfo().selective_specs;
 	for (idx_t i = 0; i < types.size(); i++) {
 		auto column_data = ColumnData::CreateColumn(GetBlockManager(), GetTableInfo(), i, start, types[i]);
+		if (i < specs.size() && specs[i] && SelectiveStats::SupportsType(specs[i]->kind, types[i].InternalType())) {
+			// selective pruning statistic: buffer the values of this column while the row group is filled
+			column_data->selective = make_uniq<SelectiveColumnState>(*specs[i], types[i].InternalType());
+		}
 		columns.push_back(std::move(column_data));
 	}
 }
@@ -251,7 +263,18 @@ void CollectionScanState::Initialize(const vector<LogicalType> &types) {
 bool RowGroup::InitializeScanWithOffset(CollectionScanState &state, idx_t vector_offset) {
 	auto &column_ids = state.GetColumnIds();
 	auto &filters = state.GetFilterInfo();
-	if (!CheckZonemap(filters)) {
+	uint8_t prune_cause;
+	if (!CheckZonemap(filters, prune_cause, state.predcache)) {
+		if (state.predcache) {
+			state.predcache->OnPruned(*this, prune_cause);
+		}
+		if (state.pruning_local) {
+			if (prune_cause == 4) {
+				state.pruning_local->OnPrunedPredicateCache(*this);
+			} else {
+				state.pruning_local->OnPruned(*this, filters, prune_cause == 3);
+			}
+		}
 		return false;
 	}
 
@@ -263,6 +286,12 @@ bool RowGroup::InitializeScanWithOffset(CollectionScanState &state, idx_t vector
 	if (state.max_row_group_row == 0) {
 		// exceeded row groups to scan
 		return false;
+	}
+	if (state.pruning_local) {
+		state.pruning_local->OnEnter(*this, state.max_row_group_row);
+	}
+	if (state.predcache) {
+		state.predcache->OnEnter(*this, state.max_row_group_row);
 	}
 	D_ASSERT(state.column_scans);
 	for (idx_t i = 0; i < column_ids.size(); i++) {
@@ -277,7 +306,18 @@ bool RowGroup::InitializeScanWithOffset(CollectionScanState &state, idx_t vector
 bool RowGroup::InitializeScan(CollectionScanState &state) {
 	auto &column_ids = state.GetColumnIds();
 	auto &filters = state.GetFilterInfo();
-	if (!CheckZonemap(filters)) {
+	uint8_t prune_cause;
+	if (!CheckZonemap(filters, prune_cause, state.predcache)) {
+		if (state.predcache) {
+			state.predcache->OnPruned(*this, prune_cause);
+		}
+		if (state.pruning_local) {
+			if (prune_cause == 4) {
+				state.pruning_local->OnPrunedPredicateCache(*this);
+			} else {
+				state.pruning_local->OnPruned(*this, filters, prune_cause == 3);
+			}
+		}
 		return false;
 	}
 	state.row_group = this;
@@ -286,6 +326,12 @@ bool RowGroup::InitializeScan(CollectionScanState &state) {
 	    this->start > state.max_row ? 0 : MinValue<idx_t>(this->count, state.max_row - this->start);
 	if (state.max_row_group_row == 0) {
 		return false;
+	}
+	if (state.pruning_local) {
+		state.pruning_local->OnEnter(*this, state.max_row_group_row);
+	}
+	if (state.predcache) {
+		state.predcache->OnEnter(*this, state.max_row_group_row);
 	}
 	D_ASSERT(state.column_scans);
 	for (idx_t i = 0; i < column_ids.size(); i++) {
@@ -429,24 +475,95 @@ FilterPropagateResult RowGroup::CheckRowIdFilter(const TableFilter &filter, idx_
 	return filter.CheckStatistics(dummy_stats);
 }
 
+bool RowGroup::RowIdSkipEnabled() {
+	static const bool enabled = []() {
+		auto env = std::getenv("PRUNING_ROWID_SKIP");
+		return env && env[0] == '1' && env[1] == '\0';
+	}();
+	return enabled;
+}
+
+FilterPropagateResult RowGroup::CheckColumnZonemap(storage_t column_index, TableFilter &filter) {
+	if (column_index == COLUMN_IDENTIFIER_ROW_ID && RowIdSkipEnabled()) {
+		// row-id range check: the row ids of this row group are exactly [start, start + count - 1]
+		// only "no row id can match" is used (skip the row group); otherwise behave like stock (no pruning possible)
+		idx_t rg_count = this->count.load();
+		if (rg_count > 0 &&
+		    CheckRowIdFilter(filter, this->start, this->start + rg_count - 1) == FilterPropagateResult::FILTER_ALWAYS_FALSE) {
+			return FilterPropagateResult::FILTER_ALWAYS_FALSE;
+		}
+	}
+	return GetColumn(column_index).CheckZonemap(filter);
+}
+
+uint64_t RowGroup::BuildSelectiveStatsFromStorage(const vector<SelectiveColumnSpec *> &specs) {
+	uint64_t read_ns = 0;
+	idx_t rg_count = count.load();
+	if (rg_count == 0) {
+		return 0;
+	}
+	auto &types = GetCollection().GetTypes();
+	for (idx_t c = 0; c < specs.size() && c < GetColumnCount(); c++) {
+		if (!specs[c] || !SelectiveStats::SupportsType(specs[c]->kind, types[c].InternalType())) {
+			continue;
+		}
+		auto &column = GetColumn(c);
+		if (column.selective) {
+			continue;
+		}
+		// the statistic covers every stored row of the row group (incl. deleted rows: a superset is safe), also the
+		// last, partial row group
+		auto state = make_uniq<SelectiveColumnState>(*specs[c], types[c].InternalType());
+		ColumnScanState scan_state;
+		scan_state.Initialize(types[c], nullptr);
+		column.InitializeScan(scan_state);
+		DataChunk chunk;
+		chunk.Initialize(Allocator::DefaultAllocator(), vector<LogicalType> {types[c]});
+		for (idx_t v = 0; v * STANDARD_VECTOR_SIZE < rg_count; v++) {
+			chunk.Reset();
+			auto t0 = std::chrono::steady_clock::now();
+			auto n = column.ScanCommitted(v, scan_state, chunk.data[0], true);
+			read_ns += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+			               std::chrono::steady_clock::now() - t0)
+			               .count();
+			state->Append(chunk.data[0], n);
+		}
+		state->Finish();
+		column.selective = std::move(state);
+	}
+	return read_ns;
+}
+
 bool RowGroup::CheckZonemap(ScanFilterInfo &filters) {
-	std::vector<bool> contains_lessthan(GetColumnCount());
-	std::vector<bool> contains_greaterthan(GetColumnCount());
-	std::vector<Value> lower_value(GetColumnCount());
-	std::vector<Value> upper_value(GetColumnCount());
+	bool pruned_by_additional;
+	return CheckZonemap(filters, pruned_by_additional);
+}
+
+bool RowGroup::CheckZonemap(ScanFilterInfo &filters, bool &pruned_by_additional) {
+	uint8_t cause = 0;
+	auto result = CheckZonemap(filters, cause, nullptr);
+	pruned_by_additional = !result && cause == 3;
+	return result;
+}
+
+bool RowGroup::CheckZonemap(ScanFilterInfo &filters, uint8_t &cause, PredicateCacheScan *predcache) {
+	cause = 1;
 	auto &filter_list = filters.GetFilterList();
 	// new row group - label all filters as up for grabs again
 	filters.CheckAllFilters();
+	// filters (among the first 64) that min/max proved to be always true: a selective statistic cannot prune them
+	uint64_t minmax_always_true = 0;
 	for (idx_t i = 0; i < filter_list.size(); i++) {
 		auto &entry = filter_list[i];
 		auto &filter = entry.filter;
 		auto base_column_index = entry.table_column_index;
-		GetColumn(base_column_index).stats->statistics.is_rowgroup = true;
-		auto prune_result = GetColumn(base_column_index).CheckZonemap(filter);
-		// printf("prune result: %d\n", (int)prune_result);
+
+		auto prune_result = CheckColumnZonemap(base_column_index, filter);
 		if (prune_result == FilterPropagateResult::FILTER_ALWAYS_FALSE) {
-			// printf("skipped normal\n");
 			return false;
+		}
+		if (prune_result == FilterPropagateResult::FILTER_ALWAYS_TRUE && i < 64) {
+			minmax_always_true |= 1ULL << i;
 		}
 		if (filter.filter_type == TableFilterType::OPTIONAL_FILTER) {
 			// these are only for row group checking, set as always true so we don't check it
@@ -456,41 +573,42 @@ bool RowGroup::CheckZonemap(ScanFilterInfo &filters) {
 			// label the filter as always true so we don't need to check it anymore
 			filters.SetFilterAlwaysTrue(i);
 		}
-		bool between_case_skip = false;
-		// printf("type: %d\n", (int)filter.filter_type);
-		if (filter.filter_type == TableFilterType::CONJUNCTION_AND) {
-			auto &and_filter = filter.Cast<ConjunctionAndFilter>();
-			for (auto &child_filter : and_filter.child_filters) {
-				if (child_filter->filter_type == TableFilterType::CONSTANT_COMPARISON) {
-					if (ConstantFilter *comp = dynamic_cast<ConstantFilter *>(child_filter.get())) {
-						if (comp->comparison_type == ExpressionType::COMPARE_GREATERTHANOREQUALTO) {
-							contains_greaterthan[base_column_index] = true;
-							lower_value[base_column_index] = comp->constant;
-						}
-						if (comp->comparison_type == ExpressionType::COMPARE_LESSTHANOREQUALTO) {
-							contains_lessthan[base_column_index] = true;
-							upper_value[base_column_index] = comp->constant;
-						}
-						if (contains_greaterthan[base_column_index] && contains_lessthan[base_column_index]) {
-							// check if the filter is between 2 clusters(if we are using cluster stats)
-							between_case_skip =
-							    ColumnData::RangeQueryAdditionalStats(
-							        GetColumn(base_column_index).stats->statistics,
-							        // state.column_scans[column_idx].current->stats.statistics,
-							        comp->constant.type().InternalType(), lower_value[base_column_index],
-							        upper_value[base_column_index]) == FilterPropagateResult::FILTER_ALWAYS_FALSE;
-							// printf("YES %d\n", (int)between_case_skip);
-						}
-					}
-				}
-			}
+	}
+	if (predcache && predcache->KnownEmpty(index)) {
+		// predicate cache: a previous scan with the same static filter conjunction found no qualifying row
+		cause = 4;
+		return false;
+	}
+	if (!SelectiveStats::Enabled()) {
+		return true;
+	}
+	// min/max could not prune the row group: consult the selective statistics of the filtered columns (if any)
+	for (idx_t i = 0; i < filter_list.size(); i++) {
+		if (i < 64 && (minmax_always_true >> i) & 1) {
+			continue;
 		}
-		if (between_case_skip) {
-			// printf("skipped between\n");
+		auto &entry = filter_list[i];
+		auto &column = GetColumn(entry.table_column_index);
+		if (!column.selective) {
+			continue;
+		}
+		auto stat = column.selective->stat.load(std::memory_order_acquire);
+		if (!stat) {
+			continue;
+		}
+		auto consult_start = std::chrono::steady_clock::now();
+		bool prune = SelectiveStats::FilterCanPrune(entry.filter, *stat);
+		auto consult_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() -
+		                                                                       consult_start)
+		                      .count();
+		SelectiveStats::consult_ns.fetch_add((uint64_t)consult_ns, std::memory_order_relaxed);
+		SelectiveStats::consultations.fetch_add(1, std::memory_order_relaxed);
+		if (prune) {
+			SelectiveStats::pruned.fetch_add(1, std::memory_order_relaxed);
+			cause = 3;
 			return false;
 		}
 	}
-	ConstantFilter::scanned_partitions.insert(GetColumn(0).stats->statistics.id);
 	return true;
 }
 
@@ -505,7 +623,6 @@ bool RowGroup::CheckZonemapSegments(CollectionScanState &state) {
 		auto base_column_idx = entry.table_column_index;
 		auto &filter = entry.filter;
 
-		// state.column_scans[column_idx].current->stats.statistics.is_segment = true;
 		auto prune_result = GetColumn(base_column_idx).CheckZonemap(state.column_scans[column_idx], filter);
 		if (prune_result != FilterPropagateResult::FILTER_ALWAYS_FALSE) {
 			continue;
@@ -550,6 +667,8 @@ void RowGroup::TemplatedScan(TransactionData transaction, CollectionScanState &s
 	                           TYPE != TableScanType::TABLE_SCAN_COMMITTED_ROWS_OMIT_PERMANENTLY_DELETED;
 	const auto &column_ids = state.GetColumnIds();
 	auto &filter_info = state.GetFilterInfo();
+	auto pruning_local = state.pruning_local;
+	auto predcache = state.predcache;
 	while (true) {
 		if (state.vector_index * STANDARD_VECTOR_SIZE >= state.max_row_group_row) {
 			// exceeded the amount of rows to scan
@@ -561,12 +680,25 @@ void RowGroup::TemplatedScan(TransactionData transaction, CollectionScanState &s
 		// check the sampling info if we have to sample this chunk
 		if (state.GetSamplingInfo().do_system_sample &&
 		    state.random.NextRandom() > state.GetSamplingInfo().sample_rate) {
+			if (pruning_local) {
+				pruning_local->OnVector(*this, 0, 0, 0);
+			}
+			if (predcache) {
+				predcache->OnVector(*this, 0, false);
+			}
 			NextVector(state);
 			continue;
 		}
 
 		//! first check the zonemap if we have to scan this partition
+		const idx_t vector_index_before = state.vector_index;
 		if (!CheckZonemapSegments(state)) {
+			if (pruning_local) {
+				pruning_local->OnSegmentSkip(*this, state.vector_index - vector_index_before);
+			}
+			if (predcache) {
+				predcache->OnSegmentSkip(*this, state.vector_index - vector_index_before);
+			}
 			continue;
 		}
 
@@ -576,6 +708,12 @@ void RowGroup::TemplatedScan(TransactionData transaction, CollectionScanState &s
 			count = state.row_group->GetSelVector(transaction, state.vector_index, state.valid_sel, max_count);
 			if (count == 0) {
 				// nothing to scan for this vector, skip the entire vector
+				if (pruning_local) {
+					pruning_local->OnVector(*this, max_count, 0, 0);
+				}
+				if (predcache) {
+					predcache->OnVector(*this, 0, false);
+				}
 				NextVector(state);
 				continue;
 			}
@@ -584,12 +722,19 @@ void RowGroup::TemplatedScan(TransactionData transaction, CollectionScanState &s
 			                                               state.vector_index, state.valid_sel, max_count);
 			if (count == 0) {
 				// nothing to scan for this vector, skip the entire vector
+				if (pruning_local) {
+					pruning_local->OnVector(*this, max_count, 0, 0);
+				}
+				if (predcache) {
+					predcache->OnVector(*this, 0, false);
+				}
 				NextVector(state);
 				continue;
 			}
 		} else {
 			count = max_count;
 		}
+		const bool all_rows_visible = count == max_count;
 		auto &block_manager = GetBlockManager();
 #ifndef DUCKDB_ALTERNATIVE_VERIFY
 		// // in regular operation we only prefetch from remote file systems
@@ -668,6 +813,12 @@ void RowGroup::TemplatedScan(TransactionData transaction, CollectionScanState &s
 			if (approved_tuple_count == 0) {
 				// all rows were filtered out by the table filters
 				D_ASSERT(has_filters);
+				if (pruning_local) {
+					pruning_local->OnVector(*this, max_count, 0, 0);
+				}
+				if (predcache) {
+					predcache->OnVector(*this, 0, all_rows_visible);
+				}
 				result.Reset();
 				// skip this vector in all the scans that were not scanned yet
 				for (idx_t i = 0; i < column_ids.size(); i++) {
@@ -703,6 +854,12 @@ void RowGroup::TemplatedScan(TransactionData transaction, CollectionScanState &s
 			count = approved_tuple_count;
 		}
 		result.SetCardinality(count);
+		if (pruning_local) {
+			pruning_local->OnVector(*this, max_count, count, pruning_local->CountOptional(*this, result, count));
+		}
+		if (predcache) {
+			predcache->OnVector(*this, count, all_rows_visible);
+		}
 		state.vector_index++;
 		break;
 	}
@@ -866,6 +1023,10 @@ void RowGroup::RevertAppend(idx_t row_group_start) {
 	vinfo.RevertAppend(row_group_start - this->start);
 	for (auto &column : GetColumns()) {
 		column->RevertAppend(UnsafeNumericCast<row_t>(row_group_start));
+		if (column->selective) {
+			// the statistic (or the buffer) would not match the remaining + future rows: never use one here
+			column->selective->Invalidate(true);
+		}
 	}
 	SetCount(MinValue<idx_t>(row_group_start - this->start, this->count));
 	Verify();
@@ -882,12 +1043,6 @@ void RowGroup::InitializeAppend(RowGroupAppendState &append_state) {
 	}
 }
 
-void RowGroup::InitStats(RowGroupAppendState &state) {
-	for (idx_t i = 0; i < GetColumnCount(); i++) {
-		GetColumn(i).InitStats(state.row_group->GetColumn(i).GetStats()->statistics);
-	}
-}
-
 void RowGroup::Append(RowGroupAppendState &state, DataChunk &chunk, idx_t append_count) {
 	// append to the current row_group
 	D_ASSERT(chunk.ColumnCount() == GetColumnCount());
@@ -896,8 +1051,20 @@ void RowGroup::Append(RowGroupAppendState &state, DataChunk &chunk, idx_t append
 		auto prev_allocation_size = col_data.GetAllocationSize();
 		col_data.Append(state.states[i], chunk.data[i], append_count);
 		allocation_size += col_data.GetAllocationSize() - prev_allocation_size;
+		if (col_data.selective) {
+			col_data.selective->Append(chunk.data[i], append_count);
+		}
 	}
 	state.offset_in_row_group += append_count;
+	if (state.offset_in_row_group >= GetRowGroupSize()) {
+		// the row group is full: build the selective statistics (the last, partial row group gets none)
+		for (idx_t i = 0; i < GetColumnCount(); i++) {
+			auto &col_data = GetColumn(i);
+			if (col_data.selective) {
+				col_data.selective->Finish();
+			}
+		}
+	}
 }
 
 void RowGroup::CleanupAppend(transaction_t lowest_transaction, idx_t start, idx_t count) {
@@ -915,6 +1082,9 @@ void RowGroup::Update(TransactionData transaction, DataTable &data_table, DataCh
 	for (idx_t i = 0; i < column_ids.size(); i++) {
 		auto column = column_ids[i];
 		auto &col_data = GetColumn(column.index);
+		if (col_data.selective) {
+			col_data.selective->Invalidate(true);
+		}
 		D_ASSERT(col_data.type.id() == update_chunk.data[i].GetType().id());
 		if (offset > 0) {
 			Vector sliced_vector(update_chunk.data[i], offset, offset + count);
@@ -935,6 +1105,9 @@ void RowGroup::UpdateColumn(TransactionData transaction, DataTable &data_table, 
 	auto primary_column_idx = column_path[0];
 	D_ASSERT(primary_column_idx < columns.size());
 	auto &col_data = GetColumn(primary_column_idx);
+	if (col_data.selective) {
+		col_data.selective->Invalidate(true);
+	}
 	if (offset > 0) {
 		Vector sliced_vector(updates.data[0], offset, offset + count);
 		sliced_vector.Flatten(count);

@@ -31,6 +31,8 @@ class PartialBlockManager;
 struct DataTableInfo;
 class ExpressionExecutor;
 class RowGroupCollection;
+class PredicateCacheScan;
+struct SelectiveColumnSpec;
 class RowGroupWriter;
 class UpdateSegment;
 class TableStatistics;
@@ -72,6 +74,8 @@ struct RowGroupWriteData {
 class RowGroup : public SegmentBase<RowGroup> {
 public:
 	friend class ColumnData;
+	friend class PruningScanLocal;
+	friend class PredicateCacheScan;
 
 public:
 	RowGroup(RowGroupCollection &collection, idx_t start, idx_t count);
@@ -121,6 +125,11 @@ public:
 	//! Checks the given set of table filters against the row-group statistics. Returns false if the entire row group
 	//! can be skipped.
 	bool CheckZonemap(ScanFilterInfo &filters);
+	//! Same; pruned_by_additional is set if min/max could not prune but a selective statistic could
+	bool CheckZonemap(ScanFilterInfo &filters, bool &pruned_by_additional);
+	//! cause: 1 = min/max zonemap, 3 = selective statistic, 4 = predicate cache (consulted after min/max, before the
+	//! selective statistics)
+	bool CheckZonemap(ScanFilterInfo &filters, uint8_t &cause, PredicateCacheScan *predcache);
 	//! Checks the given set of table filters against the per-segment statistics. Returns false if any segments were
 	//! skipped.
 	bool CheckZonemapSegments(CollectionScanState &state);
@@ -193,8 +202,15 @@ public:
 	idx_t GetRowGroupSize() const;
 
 	static FilterPropagateResult CheckRowIdFilter(const TableFilter &filter, idx_t beg_row, idx_t end_row);
+	//! Row-id range check (env PRUNING_ROWID_SKIP=1): true if row-group level pruning on rowid filters is enabled
+	static bool RowIdSkipEnabled();
+	//! Row-group zonemap check of one filter on a table column; for the rowid column (if RowIdSkipEnabled) the filter
+	//! is checked against this row group's row-id range [start, start + count - 1]
+	FilterPropagateResult CheckColumnZonemap(storage_t column_index, TableFilter &filter);
+	//! Build-on-load (PRUNING_STATS_BUILD_ON_LOAD): build the selective statistics of the selected columns of this
+	//! (persistent) row group by scanning their committed data. Returns the time spent reading the data (ns).
+	uint64_t BuildSelectiveStatsFromStorage(const vector<SelectiveColumnSpec *> &specs);
 
-	virtual void InitStats(RowGroupAppendState &state);
 	vector<MetaBlockPointer> CheckpointDeletes(MetadataManager &manager);
 
 private:
